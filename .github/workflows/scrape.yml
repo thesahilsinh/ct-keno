@@ -2,7 +2,7 @@ name: Scrape Keno
 
 on:
   schedule:
-    # safety net — restarts the loop if it ever breaks (best-effort, ~5 min min)
+    # backup only — restarts the loop if the self-trigger chain ever breaks
     - cron: "*/5 * * * *"
   workflow_dispatch: {}   # allow manual trigger
 
@@ -18,6 +18,7 @@ concurrency:
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 58
     steps:
       - uses: actions/checkout@v4
 
@@ -25,46 +26,44 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Scrape and build data
+      # One run keeps scraping for ~55 min (scrape every ~50s) instead of the
+      # old one-scrape-then-re-trigger design. A single mid-run failure no
+      # longer kills the chain (the loop continues), and there are far fewer
+      # runs overall, so far fewer chances for a transient startup_failure.
+      - name: Scrape loop
         env:
           TZ: America/New_York
-        run: python build_data.py
-
-      - name: Commit updated data
         run: |
           git config user.name "keno-bot"
           git config user.email "keno-bot@users.noreply.github.com"
-          git add data/draws.csv data/draws.json data/history.json data/sim.json data/live.json
-          if git diff --cached --quiet; then
-            echo "no changes"
-          else
-            git commit -m "scrape: $(date -u +%Y-%m-%dT%H:%M:%SZ) [skip vercel]"
-            git push || {
-              echo "push race lost — rebasing our scrape onto origin/main"
-              git fetch origin main
-              git rebase origin/main || {
-                # data-file conflicts: keep OUR fresh scrape (--theirs during rebase)
-                git checkout --theirs -- data/ 2>/dev/null || true
-                git add -A data/
-                GIT_EDITOR=true git rebase --continue || git rebase --abort
-              }
-              git push
-            }
-          fi
+          END=$((SECONDS + 3300))   # ~55 min
+          while [ $SECONDS -lt $END ]; do
+            python build_data.py || echo "build failed — continuing loop"
+            git add data/draws.csv data/draws.json data/history.json data/sim.json data/live.json
+            if ! git diff --cached --quiet; then
+              git commit -m "scrape: $(date -u +%Y-%m-%dT%H:%M:%SZ) [skip vercel]"
+              if ! git push; then
+                echo "push race lost — rebasing our scrape onto origin/main"
+                git fetch origin main
+                git rebase origin/main || {
+                  git checkout --theirs -- data/ 2>/dev/null || true
+                  git add -A data/
+                  GIT_EDITOR=true git rebase --continue || git rebase --abort
+                }
+                git push
+              fi
+            fi
+            sleep 50
+          done
 
-      - name: Re-trigger in 2 minutes
+      - name: Re-trigger
         if: always()
         env:
           PAT: ${{ secrets.PAT }}
         run: |
-          if [ -z "$PAT" ]; then
-            echo "PAT secret not set — falling back to 5-min cron only"
-            exit 0
+          if [ -n "$PAT" ]; then
+            curl -s -X POST               -H "Authorization: token $PAT"               -H "Accept: application/vnd.github.v3+json"               https://api.github.com/repos/thesahilsinh/ct-keno/actions/workflows/scrape.yml/dispatches               -d '{"ref":"main"}'
+            echo "re-triggered"
+          else
+            echo "PAT secret not set — relying on cron only"
           fi
-          sleep 90
-          curl -s -X POST \
-            -H "Authorization: token $PAT" \
-            -H "Accept: application/vnd.github.v3+json" \
-            https://api.github.com/repos/thesahilsinh/ct-keno/actions/workflows/scrape.yml/dispatches \
-            -d '{"ref":"main"}'
-          echo "re-triggered"
